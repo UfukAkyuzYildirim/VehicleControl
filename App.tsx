@@ -17,6 +17,10 @@ const ESP_IP = '192.168.1.201';
 const ESP_WS_URL = `ws://${ESP_IP}/ws`;
 
 const DECAY_INTERVAL_MS = 100;
+const RAMP_INTERVAL_MS = 100;
+const RAMP_STEP_UP = 3; // 0.1s'de +3 => ~1s'de +30
+const RAMP_STEP_DOWN = 1; // decay ile uyumlu
+const DRAG_ACTIVATION_PX = 6;
 const DUTY_MIN = 1;
 const DUTY_MAX = 100;
 
@@ -39,7 +43,8 @@ function dutyToY(duty: number, height: number): number {
 
 export default function App() {
   const [trackHeight, setTrackHeight] = useState(0);
-  const [duty, setDuty] = useState(0); // 0..100 (0 only during decay/idle)
+  const [duty, setDuty] = useState(0); // actual duty (0..100)
+  const [targetDuty, setTargetDuty] = useState(0); // desired duty (0..100)
   const [isDragging, setIsDragging] = useState(false);
 
   const [wsStatus, setWsStatus] = useState<'disconnected' | 'connecting' | 'connected'>('disconnected');
@@ -50,9 +55,14 @@ export default function App() {
   const trackRef = useRef<ViewType | null>(null);
   const trackTopInWindowRef = useRef(0);
   const isDraggingRef = useRef(false);
+  const gestureStartYRef = useRef<number | null>(null);
+  const hasDraggedRef = useRef(false);
 
   const lastSentDutyRef = useRef<number | null>(null);
   const decayTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const rampTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const targetDutyRef = useRef(0);
+  const dutyRef = useRef(0);
 
   const knobY = useRef(new Animated.Value(0)).current;
   const fillHeight = useRef(new Animated.Value(0)).current;
@@ -138,11 +148,33 @@ export default function App() {
     stopDecay();
     decayTimerRef.current = setInterval(() => {
       if (isDraggingRef.current) return;
-      setDuty((prev) => {
+      setTargetDuty((prev) => {
         if (prev <= 0) return 0;
         return prev - 1;
       });
     }, DECAY_INTERVAL_MS);
+  };
+
+  const stopRamp = () => {
+    if (rampTimerRef.current != null) {
+      clearInterval(rampTimerRef.current);
+      rampTimerRef.current = null;
+    }
+  };
+
+  const startRamp = () => {
+    if (rampTimerRef.current != null) return;
+    rampTimerRef.current = setInterval(() => {
+      setDuty((prev) => {
+        const target = targetDutyRef.current;
+        if (prev === target) return prev;
+
+        if (prev < target) {
+          return Math.min(target, prev + RAMP_STEP_UP);
+        }
+        return Math.max(target, prev - RAMP_STEP_DOWN);
+      });
+    }, RAMP_INTERVAL_MS);
   };
 
   const refreshTrackTop = () => {
@@ -153,16 +185,23 @@ export default function App() {
     });
   };
 
-  const updateDutyFromRelativeY = (relativeY: number) => {
-    if (trackHeight <= 0) return;
-    const nextDuty = yToDuty(relativeY, trackHeight);
-    setDuty((prev) => (prev === nextDuty ? prev : nextDuty));
+  const pageYToDutyValue = (pageY: number) => {
+    if (trackHeight <= 0) return null;
+    const relativeY = pageY - trackTopInWindowRef.current;
+    return yToDuty(relativeY, trackHeight);
   };
 
-  const updateDutyFromPageY = (pageY: number) => {
-    if (trackHeight <= 0) return;
-    const relativeY = pageY - trackTopInWindowRef.current;
-    updateDutyFromRelativeY(relativeY);
+  const updateTargetDutyFromPageY = (pageY: number) => {
+    const nextDuty = pageYToDutyValue(pageY);
+    if (nextDuty == null) return;
+    setTargetDuty((prev) => (prev === nextDuty ? prev : nextDuty));
+  };
+
+  const updateDutyDirectFromPageY = (pageY: number) => {
+    const nextDuty = pageYToDutyValue(pageY);
+    if (nextDuty == null) return;
+    setDuty(nextDuty);
+    setTargetDuty(nextDuty);
   };
 
   const handleTrackLayout = (e: LayoutChangeEvent) => {
@@ -179,40 +218,88 @@ export default function App() {
         onPanResponderTerminationRequest: () => false,
         onPanResponderGrant: (evt) => {
           stopDecay();
-          setIsDragging(true);
-          isDraggingRef.current = true;
+          // Tap davranışında ramp çalışsın diye targetDuty'yi ayarlıyoruz,
+          // fakat drag başlamadan duty'yi direkt parmağa kilitlemiyoruz.
+          setIsDragging(false);
+          isDraggingRef.current = false;
+          hasDraggedRef.current = false;
           refreshTrackTop();
 
           const pageY = evt.nativeEvent.pageY;
           if (typeof pageY === 'number') {
-            updateDutyFromPageY(pageY);
+            gestureStartYRef.current = pageY;
+            updateTargetDutyFromPageY(pageY);
+          } else {
+            gestureStartYRef.current = null;
           }
         },
         onPanResponderMove: (evt, gestureState) => {
-          const pageY = evt.nativeEvent.pageY;
-          if (typeof pageY === 'number') {
-            updateDutyFromPageY(pageY);
+          const pageY = typeof evt.nativeEvent.pageY === 'number' ? evt.nativeEvent.pageY : gestureState.moveY;
+          if (typeof pageY !== 'number') return;
+
+          if (!hasDraggedRef.current) {
+            const startY = gestureStartYRef.current;
+            const moved = startY != null ? Math.abs(pageY - startY) : Math.abs(gestureState.dy);
+            if (moved >= DRAG_ACTIVATION_PX) {
+              hasDraggedRef.current = true;
+              setIsDragging(true);
+              isDraggingRef.current = true;
+            }
+          }
+
+          if (hasDraggedRef.current) {
+            updateDutyDirectFromPageY(pageY);
             return;
           }
-          // Fallback: gestureState uses absolute screen coords.
-          if (typeof gestureState.moveY === 'number') {
-            updateDutyFromPageY(gestureState.moveY);
-          }
+
+          // Hala tap modunda: parmak sabitse ramp ile hedefe yaklaş.
+          updateTargetDutyFromPageY(pageY);
         },
         onPanResponderRelease: () => {
+          const wasTap = !hasDraggedRef.current;
           setIsDragging(false);
           isDraggingRef.current = false;
+
+          // Tap/hold ile uzak bir hedefe ramp ederken parmak bırakılınca,
+          // hedefe gitmeye devam etmesin: bulunduğu noktadan decay başlasın.
+          if (wasTap) {
+            setTargetDuty(dutyRef.current);
+          }
+
+          hasDraggedRef.current = false;
+          gestureStartYRef.current = null;
           startDecay();
         },
         onPanResponderTerminate: () => {
+          const wasTap = !hasDraggedRef.current;
           setIsDragging(false);
           isDraggingRef.current = false;
+
+          if (wasTap) {
+            setTargetDuty(dutyRef.current);
+          }
+
+          hasDraggedRef.current = false;
+          gestureStartYRef.current = null;
           startDecay();
         },
       }),
     // trackHeight is needed for mapping; other values are refs.
     [trackHeight]
   );
+
+  useEffect(() => {
+    targetDutyRef.current = targetDuty;
+  }, [targetDuty]);
+
+  useEffect(() => {
+    dutyRef.current = duty;
+  }, [duty]);
+
+  useEffect(() => {
+    startRamp();
+    return () => stopRamp();
+  }, []);
 
   useEffect(() => {
     const nextY = dutyToY(duty, trackHeight);
@@ -270,6 +357,7 @@ export default function App() {
   useEffect(() => {
     return () => {
       stopDecay();
+      stopRamp();
       wsSpinLoopRef.current?.stop();
       disconnectWs();
     };
@@ -353,7 +441,7 @@ export default function App() {
         </View>
 
         <Text style={styles.hint}>
-          Yukarıdan aşağı sürükle (1 → 100). Elini kaldırınca değer 0.1 sn’de 1 azalır.
+          Yukarıdan aşağı sürükle (1 → 100). Dokununca hedefe yavaş gider (1 sn’de ~30 artar). Elini kaldırınca değer 0.1 sn’de 1 azalır.
         </Text>
         <Text style={styles.urlHint}>{ESP_WS_URL}</Text>
 
